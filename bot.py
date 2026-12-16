@@ -373,6 +373,24 @@ async def find_reply_target(source_reply_msg_id, target_chat_id):
 
 
 # ============================================================
+# USERNAME CHECK
+# ============================================================
+
+# معرّف تيليغرام: يبدأ بحرف، 5 إلى 32 خانة (حروف إنجليزية أو أرقام أو _)
+# ولا يكون ملتصقاً بحرف قبله (حتى لا يُحسب الإيميل مثل a@b.com)
+import re
+
+USERNAME_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z][A-Za-z0-9_]{4,31}")
+
+
+def has_username(message):
+
+    text = message.text or ""
+
+    return bool(USERNAME_RE.search(text))
+
+
+# ============================================================
 # PUBLISH
 # ============================================================
 
@@ -403,10 +421,10 @@ async def publish_message(message, sender_id=None):
     # لا يتم النشر إلا إذا كانت الرسالة تحتوي على @
     # ========================================================
 
-    if not message.text or "@" not in message.text:
+    if not has_username(message):
 
         logging.info(
-            "NO @ -> NOT PUBLISHED | %s | sender=%s",
+            "NO @USERNAME -> NOT PUBLISHED | %s | sender=%s",
             source_msg_id,
             sender_id
         )
@@ -536,7 +554,7 @@ async def source_message_edited(event):
         # فيتم نشرها الآن
         if not mappings:
 
-            if message.text and "@" in message.text:
+            if has_username(message):
                 await publish_message(
                     message,
                     sender_id=event.sender_id
