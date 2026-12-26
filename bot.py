@@ -1,9 +1,12 @@
 import os
-import sqlite3
+import re
 import logging
 import asyncio
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
+import psycopg
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -15,6 +18,42 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+# ============================================================
+# HEALTH SERVER (RENDER)
+# ============================================================
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def _send_ok(self, send_body: bool = True):
+        body = b"OK"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._send_ok(send_body=True)
+
+    def do_HEAD(self):
+        self._send_ok(send_body=False)
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    raw_port = os.getenv("PORT", "").strip()
+    port = int(raw_port) if raw_port else 10000
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logging.info("Health server listening on 0.0.0.0:%s", port)
 
 
 def required(name):
@@ -61,7 +100,7 @@ BOT_TOKEN = required("BOT_TOKEN")
 OWNER_ID = integer("OWNER_ID")
 SOURCE_CHAT_ID = integer("SOURCE_CHAT_ID")
 
-DB_FILE = os.getenv("DB_FILE", "lex_publisher_2.db").strip()
+DATABASE_URL = required("DATABASE_URL")
 
 
 # ============================================================
@@ -164,60 +203,118 @@ USER_BLOCKED_TARGETS = parse_blocked_targets(
 
 
 # ============================================================
-# DATABASE
+# DATABASE (POSTGRESQL / SUPABASE)
 # ============================================================
 
-db = sqlite3.connect(DB_FILE, check_same_thread=False)
-
-db.execute(
-    """
-    CREATE TABLE IF NOT EXISTS published_messages (
-        source_msg_id INTEGER NOT NULL,
-        target_chat_id INTEGER NOT NULL,
-        target_msg_id INTEGER NOT NULL,
-        PRIMARY KEY (source_msg_id, target_chat_id)
-    )
-    """
-)
-
-db.commit()
-
+db_conn = None
 db_lock = asyncio.Lock()
 
 
+def _get_db_conn():
+    global db_conn
+
+    if db_conn is None or db_conn.closed or db_conn.broken:
+        url = DATABASE_URL
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://"):]
+
+        kwargs = {
+            "autocommit": True,
+            "prepare_threshold": None,
+            "connect_timeout": 10,
+        }
+        if "sslmode=" not in url:
+            kwargs["sslmode"] = "require"
+
+        db_conn = psycopg.connect(url, **kwargs)
+
+    return db_conn
+
+
+def _close_db_conn():
+    global db_conn
+
+    if db_conn is not None:
+        try:
+            db_conn.close()
+        except Exception:
+            pass
+        db_conn = None
+
+
+def _run_db(operation):
+    try:
+        conn = _get_db_conn()
+        return operation(conn)
+    except (psycopg.OperationalError, psycopg.InterfaceError):
+        logging.warning("Database connection dropped, reconnecting...")
+        _close_db_conn()
+        conn = _get_db_conn()
+        return operation(conn)
+
+
+def init_db():
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS published_messages (
+                    source_msg_id BIGINT NOT NULL,
+                    target_chat_id BIGINT NOT NULL,
+                    target_msg_id BIGINT NOT NULL,
+                    PRIMARY KEY (source_msg_id, target_chat_id)
+                )
+                """
+            )
+
+    _run_db(_op)
+
+
 async def save_mapping(source_msg_id, target_chat_id, target_msg_id):
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO published_messages
+                (source_msg_id, target_chat_id, target_msg_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (source_msg_id, target_chat_id)
+                DO UPDATE SET target_msg_id = EXCLUDED.target_msg_id
+                """,
+                (int(source_msg_id), int(target_chat_id), int(target_msg_id))
+            )
+
     async with db_lock:
-        db.execute(
-            """
-            INSERT OR REPLACE INTO published_messages
-            (source_msg_id, target_chat_id, target_msg_id)
-            VALUES (?, ?, ?)
-            """,
-            (source_msg_id, target_chat_id, target_msg_id)
-        )
-        db.commit()
+        await asyncio.to_thread(_run_db, _op)
 
 
 async def get_mappings(source_msg_id):
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT target_chat_id, target_msg_id
+                FROM published_messages
+                WHERE source_msg_id = %s
+                """,
+                (int(source_msg_id),)
+            )
+            return cur.fetchall()
+
     async with db_lock:
-        cursor = db.execute(
-            """
-            SELECT target_chat_id, target_msg_id
-            FROM published_messages
-            WHERE source_msg_id = ?
-            """,
-            (source_msg_id,)
-        )
-        return cursor.fetchall()
+        return await asyncio.to_thread(_run_db, _op)
 
 
 async def delete_all_mappings(source_msg_id):
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM published_messages WHERE source_msg_id = %s",
+                (int(source_msg_id),)
+            )
+
     async with db_lock:
-        db.execute(
-            "DELETE FROM published_messages WHERE source_msg_id = ?",
-            (source_msg_id,)
-        )
-        db.commit()
+        await asyncio.to_thread(_run_db, _op)
 
 
 # ============================================================
@@ -378,8 +475,6 @@ async def find_reply_target(source_reply_msg_id, target_chat_id):
 
 # معرّف تيليغرام: يبدأ بحرف، 5 إلى 32 خانة (حروف إنجليزية أو أرقام أو _)
 # ولا يكون ملتصقاً بحرف قبله (حتى لا يُحسب الإيميل مثل a@b.com)
-import re
-
 USERNAME_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z][A-Za-z0-9_]{4,31}")
 
 
@@ -898,7 +993,7 @@ async def startup():
     logging.info("Admins: %s", sorted(ADMIN_IDS))
     logging.info("Personal channels: %s", PERSONAL_CHANNELS)
     logging.info("Blocked targets: %s", USER_BLOCKED_TARGETS)
-    logging.info("Database: %s", DB_FILE)
+    logging.info("Database: PostgreSQL (Supabase) configured: %s", bool(DATABASE_URL))
     logging.info("USER_SESSION configured: %s", bool(USER_SESSION))
     logging.info("======================================")
 
@@ -908,6 +1003,9 @@ async def startup():
 # ============================================================
 
 async def main():
+
+    await asyncio.to_thread(init_db)
+    logging.info("PostgreSQL database initialized")
 
     await bot_client.start(bot_token=BOT_TOKEN)
 
@@ -929,6 +1027,7 @@ async def main():
 if __name__ == "__main__":
 
     try:
+        start_health_server()
         asyncio.run(main())
 
     except KeyboardInterrupt:
