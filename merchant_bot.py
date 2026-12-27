@@ -850,9 +850,10 @@ async def command_status(event):
 # /del
 # ============================================================
 
-@bot_client.on(events.NewMessage(pattern=r"^/del(?:@\w+)?(?:\s+(\d+))?$"))
-async def command_delete(event):
-
+@user_client.on(events.MessageDeleted(chats=SOURCE_CHAT_ID))
+@bot_client.on(events.MessageDeleted(chats=SOURCE_CHAT_ID))
+async def source_message_deleted(event):
+    
     if event.chat_id != SOURCE_CHAT_ID:
         return
 
