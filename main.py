@@ -4,6 +4,7 @@ import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dotenv import load_dotenv
+from telethon.errors import FloodWaitError
 
 load_dotenv()
 
@@ -82,6 +83,15 @@ async def supervise(name, coro_func, delay=15):
         except asyncio.CancelledError:
             logging.info("[%s] Cancelled.", name)
             raise
+        except FloodWaitError as e:
+            wait_time = max(int(e.seconds) + 15, delay)
+            logging.warning(
+                "[%s] FloodWaitError: waiting %ss before restart",
+                name,
+                wait_time,
+            )
+            await asyncio.sleep(wait_time)
+            continue
         except Exception:
             logging.exception(
                 "[%s] Crashed, restarting in %ss",
